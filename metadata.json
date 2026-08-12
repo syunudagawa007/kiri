@@ -1,5 +1,5 @@
 {
-  "name": "Kiri-AI: Smart Clip Generator",
+  "name": "MovieCut: Smart Clip Generator",
   "description": "An AI-powered dashboard to analyze YouTube videos and generate viral clip candidates with timestamps, titles, and virality scores. Supports batch planning of 10-30 clips.",
   "requestFramePermissions": []
 }

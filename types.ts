@@ -1,5 +1,10 @@
 export type AspectRatio = '9:16' | '4:5' | '1:1';
 
+export interface ClipSegment {
+  start: string;
+  end: string;
+}
+
 export interface ClipSuggestion {
   id: string;
   title: string;
@@ -8,6 +13,11 @@ export interface ClipSuggestion {
   duration: string;
   reason: string;
   viralityScore: number;
+  // 編集指示書ベースの生成の場合のみ設定される(AI提案の場合はundefined)
+  segments?: ClipSegment[];
+  topText?: string;
+  bottomText?: string;
+  aspectRatio?: AspectRatio;
 }
 
 export interface VideoConfig {
@@ -16,8 +26,8 @@ export interface VideoConfig {
   videoDuration: number; // Duration in seconds
   videoWidth: number;
   videoHeight: number;
-  channelUrl: string;
   videoUrl: string;
+  instructionUrl: string;
   clipCount: number;
   clipDuration: number; // Target duration in seconds
   aspectRatio: AspectRatio;

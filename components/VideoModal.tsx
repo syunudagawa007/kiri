@@ -10,7 +10,7 @@ interface VideoModalProps {
   startTime: string;
   endTime: string;
   aspectRatio: AspectRatio;
-  onDownload: () => void;
+  onDownload: (c: any, overlay?: Blob | null) => void;
   isProcessing: boolean;
   progress: number;
 }

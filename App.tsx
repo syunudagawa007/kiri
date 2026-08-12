@@ -2,7 +2,8 @@ import React, { useState, useRef, useEffect } from 'react';
 
 import { AppState, ClipSuggestion, VideoConfig, CLIP_COUNTS, CLIP_DURATIONS, ASPECT_RATIOS } from './types';
 import { generateClips } from './services/geminiService';
-import { processVideoClip } from './services/ffmpegService';
+import { processVideoClip, processMultiSegmentClip } from './services/ffmpegService';
+import { parseInstructionFile, parseInstructionUrl, InstructionClip } from './services/sheetInstructionService';
 import { ScissorsIcon, SparklesIcon, RefreshIcon, UploadIcon } from './components/Icons';
 import ClipCard from './components/ClipCard';
 import VideoModal from './components/VideoModal';
@@ -17,8 +18,8 @@ const App: React.FC = () => {
     videoDuration: 0,
     videoWidth: 0,
     videoHeight: 0,
-    channelUrl: '',
     videoUrl: '',
+    instructionUrl: '',
     clipCount: 10,
     clipDuration: 60,
     aspectRatio: '9:16',
@@ -28,6 +29,12 @@ const App: React.FC = () => {
   });
   const [clips, setClips] = useState<ClipSuggestion[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [isFetchingVideo, setIsFetchingVideo] = useState(false);
+
+  // 編集指示書(Excel/スプレッドシート)ベースの生成フロー
+  const [instructionClips, setInstructionClips] = useState<InstructionClip[] | null>(null);
+  const [instructionFileName, setInstructionFileName] = useState<string | null>(null);
+  const instructionFileInputRef = useRef<HTMLInputElement>(null);
 
   // Modal State
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -68,6 +75,112 @@ const App: React.FC = () => {
     }
   };
 
+  const isYouTubeUrl = (url: string) => /(?:youtube\.com|youtu\.be)/i.test(url);
+
+  const handleVideoUrlSubmit = async () => {
+    if (!config.videoUrl.trim()) {
+      setError("動画URLを入力してください");
+      return;
+    }
+
+    try {
+      setError(null);
+      setIsFetchingVideo(true);
+
+      let blob: Blob;
+      let fileName = 'video_from_url.mp4';
+
+      if (isYouTubeUrl(config.videoUrl)) {
+        // サーバー(yt-dlp)経由でYouTube動画を解決・ストリーミング取得する
+        const response = await fetch('/api/resolve-youtube', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({ url: config.videoUrl }),
+        });
+        if (!response.ok) {
+          const body = await response.json().catch(() => ({}));
+          throw new Error(body.error || `HTTPエラー: ${response.status}`);
+        }
+        blob = await response.blob();
+        fileName = 'youtube_video.mp4';
+      } else {
+        const response = await fetch(config.videoUrl);
+        if (!response.ok) {
+          throw new Error(`HTTPエラー: ${response.status}`);
+        }
+        blob = await response.blob();
+        if (!blob.type.startsWith('video/')) {
+          throw new Error("URLは動画ファイルではありません");
+        }
+      }
+
+      const file = new File([blob], fileName, { type: blob.type || 'video/mp4' });
+
+      if (config.videoObjectUrl) {
+        URL.revokeObjectURL(config.videoObjectUrl);
+      }
+
+      const objectUrl = URL.createObjectURL(file);
+      setConfig(prev => ({
+        ...prev,
+        videoFile: file,
+        videoObjectUrl: objectUrl,
+        videoDuration: 0,
+        videoWidth: 0,
+        videoHeight: 0
+      }));
+    } catch (err: any) {
+      setError(`URLから動画を読み込めませんでした: ${err.message}`);
+    } finally {
+      setIsFetchingVideo(false);
+    }
+  };
+
+  const handleInstructionUrlSubmit = async () => {
+    if (!config.instructionUrl.trim()) {
+      setError("指示書URLを入力してください");
+      return;
+    }
+
+    try {
+      setError(null);
+      const parsed = await parseInstructionUrl(config.instructionUrl);
+      if (parsed.length === 0) {
+        throw new Error("指示書から有効な行を読み取れませんでした。列見出し(動画名/開始/終了)を確認してください。");
+      }
+      setInstructionClips(parsed);
+      setInstructionFileName(null);
+    } catch (err: any) {
+      setError(`指示書を読み込めませんでした: ${err.message}`);
+    }
+  };
+
+  const handleInstructionFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    try {
+      setError(null);
+      const parsed = await parseInstructionFile(file);
+      if (parsed.length === 0) {
+        throw new Error("指示書から有効な行を読み取れませんでした。列見出し(動画名/開始/終了)を確認してください。");
+      }
+      setInstructionClips(parsed);
+      setInstructionFileName(file.name);
+      setConfig(prev => ({ ...prev, instructionUrl: '' }));
+    } catch (err: any) {
+      setError(`指示書を読み込めませんでした: ${err.message}`);
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const clearInstructionSheet = () => {
+    setInstructionClips(null);
+    setInstructionFileName(null);
+  };
+
   const handleMetadataLoaded = (e: React.SyntheticEvent<HTMLVideoElement>) => {
     const target = e.currentTarget;
     const { duration, videoWidth, videoHeight } = target;
@@ -79,12 +192,37 @@ const App: React.FC = () => {
       setError("動画ファイルをアップロードしてください");
       return;
     }
+    if (!instructionClips && !config.context.trim()) {
+      setError("AIへの指示を入力するか、編集指示書を読み込んでください");
+      return;
+    }
 
     setAppState(AppState.ANALYZING);
     setError(null);
     setClips([]);
 
     try {
+      // 編集指示書がある場合はAIを一切呼ばず、指示書の内容をそのままクリップとして採用する
+      if (instructionClips && instructionClips.length > 0) {
+        const generatedClips: ClipSuggestion[] = instructionClips.map((ic, index) => ({
+          id: `instruction-${Date.now()}-${index}`,
+          title: ic.videoName,
+          // プレビュー/サムネイルには先頭区間のみ使用する(結合結果はダウンロード後に確認)
+          startTime: ic.segments[0].start,
+          endTime: ic.segments[0].end,
+          duration: '',
+          reason: `編集指示書の${ic.segments.length}区間を結合して生成(プレビューは先頭区間のみ)`,
+          viralityScore: 0,
+          segments: ic.segments,
+          topText: ic.topText,
+          bottomText: ic.bottomText,
+          aspectRatio: ic.aspectRatio,
+        }));
+        setClips(generatedClips);
+        setAppState(AppState.RESULTS);
+        return;
+      }
+
       const contextToUse = config.context.trim() || `(No context provided. Assuming general content for video: ${config.videoFile.name}) ${DEFAULT_CONTEXT}`;
       const timeRange = config.startTimeFilter && config.endTimeFilter ? `${config.startTimeFilter} to ${config.endTimeFilter}` : "Full Video";
 
@@ -119,7 +257,7 @@ const App: React.FC = () => {
     }
   };
 
-  const handleDownloadClip = async (clip: ClipSuggestion) => {
+  const handleDownloadClip = async (clip: ClipSuggestion, overlayBlob?: Blob | null) => {
     console.log("handleDownloadClip started for clip:", clip.id);
     if (!config.videoFile) {
       console.error("No video file selected");
@@ -138,23 +276,38 @@ const App: React.FC = () => {
         height = mainVideoRef.current.videoHeight;
       }
 
-      console.log("Starting FFmpeg processing...", { width, height, clip });
+      console.log("Starting FFmpeg processing...", { width, height, clip, hasOverlay: !!overlayBlob });
+
+      const aspectRatio = clip.aspectRatio || config.aspectRatio;
 
       // 1. Generate Video
-      const rawBlob = await processVideoClip(
-        config.videoFile,
-        width,
-        height,
-        clip.startTime,
-        clip.endTime,
-        config.aspectRatio,
-        (progress) => setProcessingProgress(progress)
-      );
+      const rawBlob = clip.segments && clip.segments.length > 0
+        ? await processMultiSegmentClip(
+            config.videoFile,
+            aspectRatio,
+            clip.segments,
+            (progress) => setProcessingProgress(progress),
+            overlayBlob
+          )
+        : await processVideoClip(
+            config.videoFile,
+            width,
+            height,
+            clip.startTime,
+            clip.endTime,
+            aspectRatio,
+            (progress) => setProcessingProgress(progress),
+            overlayBlob
+          );
 
       // ★ Fix: Explicitly define as video/mp4 to ensure browser respects filename
       const blob = new Blob([rawBlob], { type: 'video/mp4' });
 
       console.log("Blob fixed type:", blob.type, "size:", blob.size);
+
+      if (blob.size === 0) {
+        throw new Error("生成されたファイルが空です。動画形式やファイルサイズを確認してください。");
+      }
 
       // 2. Generate Safe Filename
       // Use strictly alphanumeric characters to prevent download failures
@@ -163,7 +316,7 @@ const App: React.FC = () => {
         .replace(/[^a-zA-Z0-9]/g, '_') // Replace non-alphanumeric with underscore
         .substring(0, 20); // Truncate length
 
-      const filename = `KiriAI_${safeTitle}_${timestamp}.mp4`;
+      const filename = `MovieCut_${safeTitle}_${timestamp}.mp4`;
 
       // 3. Execute Download
       const url = window.URL.createObjectURL(blob);
@@ -183,7 +336,8 @@ const App: React.FC = () => {
 
     } catch (error: any) {
       console.error("Video processing failed", error);
-      window.alert(`動画の生成に失敗しました: ${error.message}`);
+      const errorMessage = error.message || "不明なエラーが発生しました。ブラウザのコンソールを確認してください。";
+      window.alert(`動画の生成に失敗しました:\n${errorMessage}`);
     } finally {
       setProcessingClipId(null);
       setProcessingProgress(0);
@@ -206,7 +360,7 @@ const App: React.FC = () => {
               <ScissorsIcon className="w-5 h-5" />
             </div>
             <h1 className="text-xl font-bold tracking-tight bg-clip-text text-transparent bg-gradient-to-r from-white via-slate-200 to-slate-400">
-              Kiri-AI
+              MovieCut
             </h1>
           </div>
         </div>
@@ -237,6 +391,29 @@ const App: React.FC = () => {
                   <span className="w-1.5 h-1.5 rounded-full bg-brand-500"></span>
                   Step 1: 動画をアップロード
                 </label>
+
+                {/* URL Input */}
+                <div className="space-y-2">
+                  <label className="text-xs text-gray-400">またはYouTube URL/動画URLを入力</label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      placeholder="https://www.youtube.com/watch?v=... または https://example.com/video.mp4"
+                      className="flex-1 bg-dark-surface/50 border border-gray-700 rounded-xl px-4 py-3 text-white placeholder-gray-600 focus:ring-2 focus:ring-brand-500/50 focus:border-brand-500/50 outline-none transition-all"
+                      value={config.videoUrl}
+                      onChange={(e) => setConfig({ ...config, videoUrl: e.target.value })}
+                      disabled={isFetchingVideo}
+                    />
+                    <button
+                      onClick={handleVideoUrlSubmit}
+                      disabled={isFetchingVideo}
+                      className="px-4 py-3 bg-brand-600 hover:bg-brand-500 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl font-medium transition-all whitespace-nowrap"
+                    >
+                      {isFetchingVideo ? '取得中...' : '読み込み'}
+                    </button>
+                  </div>
+                </div>
+
                 <div
                   onClick={triggerFileUpload}
                   className={`relative border-2 border-dashed rounded-2xl p-10 flex flex-col items-center justify-center cursor-pointer transition-all duration-300 group ${config.videoFile
@@ -289,14 +466,55 @@ const App: React.FC = () => {
 
                   <div className="space-y-4">
                     <div className="space-y-2">
-                      <label className="text-xs text-gray-400">チャンネルURL</label>
-                      <input
-                        type="text"
-                        placeholder="https://www.youtube.com/@channel"
-                        className="w-full bg-dark-surface/50 border border-gray-700 rounded-xl px-4 py-3 text-white placeholder-gray-600 focus:ring-2 focus:ring-brand-500/50 focus:border-brand-500/50 outline-none transition-all"
-                        value={config.channelUrl}
-                        onChange={(e) => setConfig({ ...config, channelUrl: e.target.value })}
-                      />
+                      <label className="text-xs text-gray-400">編集指示書 (任意・Excel/スプレッドシートURL)</label>
+                      {instructionClips ? (
+                        <div className="flex items-center justify-between gap-2 bg-brand-500/10 border border-brand-500/30 rounded-xl px-4 py-3">
+                          <div className="text-sm text-brand-200 truncate">
+                            {instructionFileName || config.instructionUrl || '指示書'}を読込済み
+                            <span className="text-gray-400"> ({instructionClips.length}本の動画)</span>
+                          </div>
+                          <button
+                            onClick={clearInstructionSheet}
+                            className="px-3 py-1.5 bg-gray-700 hover:bg-gray-600 text-gray-200 rounded-lg text-xs font-medium whitespace-nowrap"
+                          >
+                            クリア
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          <div className="flex gap-2">
+                            <input
+                              type="text"
+                              placeholder="GoogleスプレッドシートのURL"
+                              className="flex-1 bg-dark-surface/50 border border-gray-700 rounded-xl px-4 py-3 text-white placeholder-gray-600 focus:ring-2 focus:ring-brand-500/50 focus:border-brand-500/50 outline-none transition-all"
+                              value={config.instructionUrl}
+                              onChange={(e) => setConfig({ ...config, instructionUrl: e.target.value })}
+                            />
+                            <button
+                              onClick={handleInstructionUrlSubmit}
+                              className="px-3 py-3 bg-brand-600 hover:bg-brand-500 text-white rounded-xl font-medium transition-all whitespace-nowrap text-sm"
+                            >
+                              読み込み
+                            </button>
+                          </div>
+                          <input
+                            type="file"
+                            ref={instructionFileInputRef}
+                            className="hidden"
+                            accept=".xlsx,.xls,.csv"
+                            onChange={handleInstructionFileChange}
+                          />
+                          <button
+                            onClick={() => instructionFileInputRef.current?.click()}
+                            className="text-xs text-gray-400 hover:text-brand-300 underline underline-offset-2"
+                          >
+                            またはExcelファイルをアップロード
+                          </button>
+                        </div>
+                      )}
+                      <p className="text-xs text-gray-500">
+                        指示書がある場合、AIによる再解釈を行わず指示書の内容通りに複数区間を結合して生成します。
+                      </p>
                     </div>
                     <div className="space-y-2">
                       <label className="text-xs text-gray-400">抽出範囲 (開始 - 終了)</label>
@@ -393,18 +611,20 @@ const App: React.FC = () => {
               <div className="pt-4 relative z-10">
                 <button
                   onClick={handleAnalysis}
-                  disabled={appState === AppState.ANALYZING || !config.videoFile || !config.context}
+                  disabled={appState === AppState.ANALYZING || !config.videoFile || (!instructionClips && !config.context.trim())}
                   className="btn-generate"
                 >
                   {appState === AppState.ANALYZING ? (
                     <>
                       <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-white"></div>
-                      <span className="animate-pulse text-gray-400">AIが動画を分析中...</span>
+                      <span className="animate-pulse text-gray-400">
+                        {instructionClips ? '指示書から生成中...' : 'AIが動画を分析中...'}
+                      </span>
                     </>
                   ) : (
                     <>
                       <SparklesIcon className="w-6 h-6" />
-                      切り抜きを生成する
+                      {instructionClips ? '指示書から切り抜きを生成する' : '切り抜きを生成する'}
                     </>
                   )}
                 </button>
@@ -459,10 +679,11 @@ const App: React.FC = () => {
                   key={clip.id}
                   clip={clip}
                   onPlay={() => handlePlayClip(clip.id)}
-                  onDownload={(c) => handleDownloadClip(c)}
+                  onDownload={(c, overlay) => handleDownloadClip(c, overlay)}
                   isProcessing={processingClipId === clip.id}
-
+                  aspectRatio={clip.aspectRatio || config.aspectRatio}
                   progress={processingClipId === clip.id ? processingProgress : 0}
+                  videoSrc={config.videoObjectUrl || undefined}
                 />
               ))}
             </div>
@@ -482,8 +703,8 @@ const App: React.FC = () => {
           videoSrc={config.videoObjectUrl}
           startTime={activeClip.startTime}
           endTime={activeClip.endTime}
-          aspectRatio={config.aspectRatio}
-          onDownload={() => handleDownloadClip(activeClip)}
+          aspectRatio={activeClip.aspectRatio || config.aspectRatio}
+          onDownload={(c, overlay) => handleDownloadClip(c as ClipSuggestion, overlay)}
           isProcessing={processingClipId === activeClip.id}
           progress={processingClipId === activeClip.id ? processingProgress : 0}
         />
